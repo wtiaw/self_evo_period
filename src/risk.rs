@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
 
+fn default_max_single_position_pct() -> f64 {
+    15.0
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PortfolioConfig {
     pub enabled: bool,
@@ -10,6 +14,8 @@ pub struct PortfolioConfig {
     pub max_crypto_leverage: f64,
     pub max_single_risk_pct: f64,
     pub max_total_risk_pct: f64,
+    #[serde(default = "default_max_single_position_pct")]
+    pub max_single_position_pct: f64,
     pub min_order_notional_usd: f64,
 }
 
@@ -24,9 +30,18 @@ impl Default for PortfolioConfig {
             max_crypto_leverage: 2.0,
             max_single_risk_pct: 1.0,
             max_total_risk_pct: 6.0,
+            max_single_position_pct: 15.0,
             min_order_notional_usd: 25.0,
         }
     }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SizingContext {
+    pub symbol: String,
+    pub bucket_market_count: usize,
+    pub tp1: f64,
+    pub atr: f64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -113,7 +128,7 @@ pub fn validate_order(order: &OrderRequest) -> Result<(), String> {
     }
 }
 
-/// 80% 美股 / 20% 加密四重约束自动定仓与硬拦截。反向平仓永远放行。
+/// 80% 美股 / 20% 加密五重约束动态定仓与硬拦截（按在监控标的数动态分槽 + 盈亏比/波动率调节 + 单标的集中度上限）。反向平仓永远放行。
 pub fn evaluate_order(
     config: &PortfolioConfig,
     positions: &[RiskPosition],
@@ -121,6 +136,7 @@ pub fn evaluate_order(
     entry: f64,
     sl: f64,
     reverse_exit: bool,
+    ctx: &SizingContext,
 ) -> Result<OrderEval, OrderEval> {
     let bucket = bucket_for(source);
     let bucket_label = if bucket == "us_stocks" { "美股" } else { "加密" };
@@ -128,7 +144,8 @@ pub fn evaluate_order(
     let stop_pct = ((entry - sl).abs() / entry.max(f64::EPSILON)).max(0.001);
 
     if reverse_exit || !config.enabled {
-        let notional = (total_cap * config.max_single_risk_pct / 100.0 / stop_pct).min(total_cap * 0.2);
+        let notional = (total_cap * config.max_single_risk_pct / 100.0 / stop_pct)
+            .min(total_cap * (config.max_single_position_pct.clamp(5.0, 50.0) / 100.0));
         return Ok(OrderEval {
             allowed: true,
             bucket: bucket.into(),
@@ -152,8 +169,53 @@ pub fn evaluate_order(
 
     let cur_total_notional: f64 = positions.iter().map(|p| p.notional_usd).sum();
     let cur_bucket_notional: f64 = positions.iter().filter(|p| p.bucket == bucket).map(|p| p.notional_usd).sum();
+    let cur_symbol_notional: f64 = if ctx.symbol.is_empty() {
+        0.0
+    } else {
+        positions
+            .iter()
+            .filter(|p| p.bucket == bucket && p.symbol.eq_ignore_ascii_case(&ctx.symbol))
+            .map(|p| p.notional_usd)
+            .sum()
+    };
     let cur_total_risk: f64 = positions.iter().map(|p| p.risk_usd).sum();
     let cur_bucket_risk: f64 = positions.iter().filter(|p| p.bucket == bucket).map(|p| p.risk_usd).sum();
+
+    // Dynamic slot allocation: split bucket across monitored markets (min 4 US / 2 Crypto slots),
+    // scaled by reward-to-risk quality and inverse intraday volatility, capped by hard single-symbol %.
+    let min_slots = if bucket == "us_stocks" { 4 } else { 2 };
+    let effective_slots = ctx.bucket_market_count.max(min_slots);
+    let slot_base = bucket_limit / effective_slots as f64;
+
+    let rr = if ctx.tp1 > 0.0 && (entry - sl).abs() > f64::EPSILON {
+        (ctx.tp1 - entry).abs() / (entry - sl).abs()
+    } else {
+        1.5
+    };
+    let rr_factor = if rr >= 2.2 {
+        1.15
+    } else if rr >= 1.4 {
+        1.0
+    } else {
+        0.80
+    };
+
+    let ref_vol = if bucket == "us_stocks" { 0.005 } else { 0.008 };
+    let vol_metric = if ctx.atr > 0.0 && entry > 0.0 {
+        ctx.atr / entry
+    } else {
+        stop_pct * 0.5
+    };
+    let vol_factor = if vol_metric > f64::EPSILON {
+        (ref_vol / vol_metric).sqrt().clamp(0.65, 1.15)
+    } else {
+        1.0
+    };
+
+    let single_pct = config.max_single_position_pct.clamp(2.0, 100.0);
+    let hard_single_cap = total_cap * single_pct / 100.0;
+    let dynamic_symbol_limit = (slot_base * rr_factor * vol_factor).min(hard_single_cap).min(bucket_limit);
+    let cap_by_symbol = (dynamic_symbol_limit - cur_symbol_notional).max(0.0);
 
     let cap_by_single_risk = max_single_risk_usd / stop_pct;
     let cap_by_bucket = (bucket_limit - cur_bucket_notional).max(0.0);
@@ -164,12 +226,17 @@ pub fn evaluate_order(
     let cap_by_total_risk = rem_risk / stop_pct;
 
     let sized_notional = cap_by_single_risk
+        .min(cap_by_symbol)
         .min(cap_by_bucket)
         .min(cap_by_total_lev)
         .min(cap_by_total_risk);
 
     if sized_notional < config.min_order_notional_usd {
-        let reason = if cap_by_bucket < config.min_order_notional_usd {
+        let reason = if cap_by_symbol < config.min_order_notional_usd && cap_by_bucket >= config.min_order_notional_usd {
+            format!(
+                "【组合风控拦截】单标的仓位已达动态上限（已用 ${cur_symbol_notional:.0} / 上限 ${dynamic_symbol_limit:.0}，单标上限 {single_pct:.0}%）"
+            )
+        } else if cap_by_bucket < config.min_order_notional_usd {
             format!(
                 "【组合风控拦截】{bucket_label} {:.0}% 预算桶已满（已用 ${cur_bucket_notional:.0} / 上限 ${bucket_limit:.0}）",
                 ratio * 100.0
@@ -210,10 +277,8 @@ pub fn evaluate_order(
         allowed: true,
         bucket: bucket.into(),
         reason: format!(
-            "【80/20定仓】{bucket_label}分配 ${sized_notional:.0}（约 {qty:.4}，止损风险 ${order_risk:.0}/{:.2}%，总杠杆 {:.2}x，总风险 {:.2}%）",
+            "【动态定仓】{bucket_label}按{effective_slots}标的动态分配 ${sized_notional:.0}（{qty:.4}股/币，R:R={rr:.1} 波动系数{vol_factor:.2}，单标上限${dynamic_symbol_limit:.0}，止损风险${order_risk:.0}/{:.2}%）",
             order_risk / total_cap * 100.0,
-            proj_notional / total_cap,
-            proj_risk / total_cap * 100.0,
         ),
         sized_notional_usd: (sized_notional * 100.0).round() / 100.0,
         sized_qty: (qty * 1e6).round() / 1e6,
@@ -290,22 +355,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn enforces_80_20_bucket_and_allows_reverse_exit() {
-        let cfg = PortfolioConfig::default();
-        // Empty portfolio, 2% stop on crypto -> single risk $100 / 0.02 = $5000, clipped to 20% crypto bucket ($2000)!
-        let ev = evaluate_order(&cfg, &[], "binance_spot", 100.0, 98.0, false).expect("allowed");
-        assert_eq!(ev.sized_notional_usd, 2_000.0);
-        // Now crypto bucket is full ($2000), a second crypto order must be blocked!
+    fn enforces_80_20_bucket_dynamic_slot_and_reverse_exit() {
+        let mut cfg = PortfolioConfig::default();
+        cfg.total_capital_usd = 25_000.0;
+        cfg.max_single_risk_pct = 0.8;
+        cfg.max_total_risk_pct = 5.0;
+        cfg.max_single_position_pct = 15.0;
+        // 7 US stocks monitored + tight 0.36% stop (like 5m TSLA) -> MUST NOT all-in $20,000!
+        let tsla_ctx = SizingContext {
+            symbol: "TSLA".into(),
+            bucket_market_count: 7,
+            tp1: 386.2,
+            atr: 2.0,
+        };
+        let tsla = evaluate_order(&cfg, &[], "us_stocks", 388.36, 389.76, false, &tsla_ctx).expect("tsla allowed");
+        assert!(tsla.sized_notional_usd >= 1_500.0 && tsla.sized_notional_usd <= 3_750.0);
+
+        // Crypto bucket full ($5000) blocks next crypto order, allows reverse exit & US stocks.
         let full_crypto = vec![RiskPosition {
-            bucket: "crypto".into(), notional_usd: 2_000.0, risk_usd: 40.0, ..Default::default()
+            bucket: "crypto".into(), symbol: "BTCUSDT".into(), notional_usd: 5_000.0, risk_usd: 100.0, ..Default::default()
         }];
-        let err = evaluate_order(&cfg, &full_crypto, "binance_spot", 100.0, 98.0, false).unwrap_err();
+        let crypto_ctx = SizingContext { symbol: "ETHUSDT".into(), bucket_market_count: 2, tp1: 103.0, atr: 0.8 };
+        let err = evaluate_order(&cfg, &full_crypto, "binance_spot", 100.0, 98.0, false, &crypto_ctx).unwrap_err();
         assert!(!err.allowed && err.reason.contains("加密"));
-        // Reverse exit is always allowed!
-        assert!(evaluate_order(&cfg, &full_crypto, "binance_spot", 100.0, 98.0, true).is_ok());
-        // US stocks still have their 80% bucket available!
-        let us = evaluate_order(&cfg, &full_crypto, "us_stocks", 100.0, 98.0, false).expect("us allowed");
-        assert_eq!(us.sized_notional_usd, 5_000.0);
+        assert!(evaluate_order(&cfg, &full_crypto, "binance_spot", 100.0, 98.0, true, &crypto_ctx).is_ok());
+        assert!(evaluate_order(&cfg, &full_crypto, "us_stocks", 388.36, 389.76, false, &tsla_ctx).is_ok());
     }
 
     #[test]

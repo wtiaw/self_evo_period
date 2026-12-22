@@ -42,8 +42,9 @@ export function RiskPanel({
   const [usRatioPct, setUsRatioPct] = useState("80");
   const [cryptoRatioPct, setCryptoRatioPct] = useState("20");
   const [maxLeverage, setMaxLeverage] = useState("1.0");
-  const [maxSingleRisk, setMaxSingleRisk] = useState("1.0");
-  const [maxTotalRisk, setMaxTotalRisk] = useState("6.0");
+  const [maxSingleRisk, setMaxSingleRisk] = useState("0.8");
+  const [maxTotalRisk, setMaxTotalRisk] = useState("5.0");
+  const [maxSinglePosPct, setMaxSinglePosPct] = useState("15");
 
   useEffect(() => {
     if (!risk?.config) return;
@@ -54,6 +55,7 @@ export function RiskPanel({
     setMaxLeverage(String(risk.config.max_total_leverage));
     setMaxSingleRisk(String(risk.config.max_single_risk_pct));
     setMaxTotalRisk(String(risk.config.max_total_risk_pct));
+    setMaxSinglePosPct(String(risk.config.max_single_position_pct ?? 15));
   }, [risk?.config]);
 
   const handleSave = async (e: React.FormEvent) => {
@@ -64,6 +66,7 @@ export function RiskPanel({
     const lev = Number(maxLeverage);
     const sRisk = Number(maxSingleRisk);
     const tRisk = Number(maxTotalRisk);
+    const sPos = Number(maxSinglePosPct);
 
     if (
       !Number.isFinite(cap) ||
@@ -92,6 +95,7 @@ export function RiskPanel({
         max_total_leverage: lev,
         max_single_risk_pct: sRisk,
         max_total_risk_pct: tRisk,
+        max_single_position_pct: Number.isFinite(sPos) && sPos > 0 ? sPos : 15,
       });
       if (updated.ok) {
         setSaveMsg({ type: "ok", text: "风控参数已保存并实时生效" });
@@ -560,6 +564,19 @@ export function RiskPanel({
                   step="0.1"
                   value={maxTotalRisk}
                   onChange={(e) => setMaxTotalRisk(e.target.value)}
+                  className="w-full px-2 py-1 rounded bg-[#0f1520] border border-[#1e293b] focus:border-[#38bdf8] focus:outline-none font-mono tabular-nums text-xs text-[#f1f5f9]"
+                />
+              </label>
+
+              <label className="block col-span-2">
+                <span className="block text-[10px] text-[#64748b] mb-1">
+                  单标的仓位上限 (% · 结合在监控标的数与波动率动态定仓)
+                </span>
+                <input
+                  type="number"
+                  step="1"
+                  value={maxSinglePosPct}
+                  onChange={(e) => setMaxSinglePosPct(e.target.value)}
                   className="w-full px-2 py-1 rounded bg-[#0f1520] border border-[#1e293b] focus:border-[#38bdf8] focus:outline-none font-mono tabular-nums text-xs text-[#f1f5f9]"
                 />
               </label>

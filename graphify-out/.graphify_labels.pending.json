@@ -7,14 +7,15 @@
   "5": "Manager",
   "6": "App",
   "7": "compilerOptions",
-  "8": "risk.rs",
+  "8": "broker.rs",
   "9": "vite-env.d.ts",
   "10": "self_evo_period",
   "11": "format.ts",
   "12": "ChartPanel.tsx",
   "13": "App.tsx",
-  "14": "RiskPanel.tsx",
-  "15": "cards.rs",
+  "14": "BottomDock.tsx",
+  "15": "PnlPanel.tsx",
+  "16": "CardsPanel.tsx",
   "17": "AiPanel.tsx",
   "37": "config.rs"
 }

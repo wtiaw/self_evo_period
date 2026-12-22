@@ -355,13 +355,27 @@ impl Manager {
             return Err((msg, None));
         }
         let market = self.markets.get(id).ok_or_else(|| ("未找到对应市场".to_string(), None))?;
-        let (source, reverse) = {
+        let (source, symbol, atr, reverse) = {
             let current = market.read().await;
             let rev = current.position.as_ref().is_some_and(|p| p.side != request.side);
-            (current.spec.source.clone(), rev)
+            (current.spec.source.clone(), current.spec.symbol.clone(), current.atr, rev)
+        };
+        let target_bucket = risk::bucket_for(&source);
+        let mut bucket_market_count = 0usize;
+        for m in self.markets.values() {
+            let cur = m.read().await;
+            if risk::bucket_for(&cur.spec.source) == target_bucket {
+                bucket_market_count += 1;
+            }
+        }
+        let ctx = risk::SizingContext {
+            symbol,
+            bucket_market_count,
+            tp1: request.tp1,
+            atr,
         };
         let positions = self.positions_excluding_pending(id).await;
-        match risk::evaluate_order(&self.risk, &positions, &source, request.entry, request.sl, reverse) {
+        match risk::evaluate_order(&self.risk, &positions, &source, request.entry, request.sl, reverse, &ctx) {
             Ok(mut eval) => {
                 let immediate_ev = {
                     let mut cur = market.write().await;
@@ -622,6 +636,7 @@ impl Manager {
             ("max_crypto_leverage", &mut next.max_crypto_leverage),
             ("max_single_risk_pct", &mut next.max_single_risk_pct),
             ("max_total_risk_pct", &mut next.max_total_risk_pct),
+            ("max_single_position_pct", &mut next.max_single_position_pct),
             ("min_order_notional_usd", &mut next.min_order_notional_usd),
         ] {
             if let Some(v) = value.get(key).and_then(|v| v.as_f64()) {

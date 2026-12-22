@@ -222,6 +222,7 @@ export interface PortfolioRiskConfig {
   max_crypto_leverage: number;
   max_single_risk_pct: number;
   max_total_risk_pct: number;
+  max_single_position_pct?: number;
   min_order_notional_usd: number;
 }
 
