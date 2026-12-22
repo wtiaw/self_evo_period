@@ -100,6 +100,31 @@ function mergeAndSortBars(
   return Array.from(byTime.values()).sort((a, b) => a.time - b.time);
 }
 
+const DEFAULT_WINDOW_SEC = 24 * 3600;
+
+function apply24hRange(
+  chart: IChartApi,
+  bars: ReadonlyArray<{ time: number }>,
+  minBars = 24
+): void {
+  if (bars.length === 0) return;
+  const lastTime = bars[bars.length - 1].time;
+  const fromTime = lastTime - DEFAULT_WINDOW_SEC;
+  let fromIdx = bars.findIndex((b) => b.time >= fromTime);
+  if (fromIdx < 0) fromIdx = 0;
+  // Keep at least minBars visible if market just reopened after weekend/holiday gap
+  const maxFrom = Math.max(0, bars.length - minBars);
+  if (fromIdx > maxFrom) fromIdx = maxFrom;
+  try {
+    chart.timeScale().setVisibleLogicalRange({
+      from: fromIdx,
+      to: bars.length - 1 + 6,
+    });
+  } catch {
+    chart.timeScale().fitContent();
+  }
+}
+
 export function ChartPanel({
   activeMarket,
   detail,
@@ -382,12 +407,22 @@ export function ChartPanel({
     candleSeries.setData(candles);
     emaSeries.setData(emas);
 
-    const curId = activeMarket?.id ?? null;
-    if (curId && lastMarketIdRef.current !== curId && candles.length > 0) {
-      lastMarketIdRef.current = curId;
-      mainChart.timeScale().fitContent();
+    const curKey = activeMarket ? `${activeMarket.id}:${activeMarket.interval}` : null;
+    if (curKey && lastMarketIdRef.current !== curKey && candles.length > 0) {
+      lastMarketIdRef.current = curKey;
+      apply24hRange(mainChart, mergedMainBars);
+      if (subModeRef.current === "volume" && subChartRef.current) {
+        const range = mainChart.timeScale().getVisibleLogicalRange();
+        if (range) {
+          try {
+            subChartRef.current.timeScale().setVisibleLogicalRange(range);
+          } catch {
+            // Ignore before subChart has data
+          }
+        }
+      }
     }
-  }, [mergedMainBars, activeMarket?.id]);
+  }, [mergedMainBars, activeMarket?.id, activeMarket?.interval]);
 
   // Update sub-chart series visibility & data
   useEffect(() => {
@@ -438,7 +473,7 @@ export function ChartPanel({
       highCandle.setData(candles);
       highEma.setData(emas);
       if (candles.length > 0) {
-        subChart.timeScale().fitContent();
+        apply24hRange(subChart, mergedHighBars, 20);
       }
     }
   }, [subMode, mergedMainBars, mergedHighBars]);
@@ -536,9 +571,21 @@ export function ChartPanel({
   };
 
   const handleResetView = () => {
-    mainChartRef.current?.timeScale().fitContent();
-    if (subMode === "high_tf") {
-      subChartRef.current?.timeScale().fitContent();
+    if (mainChartRef.current && mergedMainBars.length > 0) {
+      apply24hRange(mainChartRef.current, mergedMainBars);
+      if (subMode === "volume" && subChartRef.current) {
+        const range = mainChartRef.current.timeScale().getVisibleLogicalRange();
+        if (range) {
+          try {
+            subChartRef.current.timeScale().setVisibleLogicalRange(range);
+          } catch {
+            // Ignore
+          }
+        }
+      }
+    }
+    if (subMode === "high_tf" && subChartRef.current && mergedHighBars.length > 0) {
+      apply24hRange(subChartRef.current, mergedHighBars, 20);
     }
   };
 
