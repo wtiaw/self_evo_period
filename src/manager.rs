@@ -1,0 +1,537 @@
+use std::{collections::HashMap, sync::Arc};
+
+use tokio::{sync::RwLock, task::JoinHandle};
+
+use crate::{
+    broker::{self, Trade},
+    cards,
+    config::{self, MarketSpec, PersistedMarkets, Settings},
+    engine::{self, MarketState},
+    net,
+    risk::{self, OrderEval, OrderRequest, PortfolioConfig},
+};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub manager: Arc<RwLock<Manager>>,
+}
+
+pub struct Manager {
+    pub settings: Settings,
+    pub markets: HashMap<String, Arc<RwLock<MarketState>>>,
+    pub tasks: HashMap<String, JoinHandle<()>>,
+    pub active: String,
+    pub risk: PortfolioConfig,
+    pub cards: Vec<cards::Card>,
+    pub seed: String,
+    pub client: reqwest::Client,
+}
+
+impl AppState {
+    pub async fn load() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let settings = Settings::load()?;
+        let client = net::shared_client()?;
+        let persisted: PersistedMarkets = config::load_json(&settings.data_dir.join("markets.json"))
+            .unwrap_or_else(|_| config::default_markets());
+        let risk = config::load_json(&settings.data_dir.join("portfolio_risk.json")).unwrap_or_default();
+        let cards = cards::load_cards(&settings.root, None).unwrap_or_default();
+        let seed = cards::load_seed_prompt(&settings.root).unwrap_or_default();
+        let mut manager = Manager {
+            settings,
+            markets: HashMap::new(),
+            tasks: HashMap::new(),
+            active: persisted.active,
+            risk,
+            cards,
+            seed,
+            client,
+        };
+        for spec in persisted.markets {
+            manager.spawn_market(spec).await;
+        }
+        if !manager.markets.contains_key(&manager.active) {
+            manager.active = manager.markets.keys().next().cloned().unwrap_or_default();
+        }
+        Ok(Self {
+            manager: Arc::new(RwLock::new(manager)),
+        })
+    }
+
+    pub async fn settings(&self) -> Settings {
+        self.manager.read().await.settings.clone()
+    }
+}
+
+impl Manager {
+    async fn spawn_market(&mut self, spec: MarketSpec) {
+        let id = spec.id.clone();
+        let market = Arc::new(RwLock::new(MarketState::new(spec)));
+        let task_market = market.clone();
+        let client = self.client.clone();
+        let task = tokio::spawn(async move {
+            engine::run_market(task_market, client).await;
+        });
+        self.markets.insert(id.clone(), market);
+        self.tasks.insert(id, task);
+    }
+
+    async fn save_markets(&self) -> Result<(), String> {
+        let mut specs = Vec::new();
+        for market in self.markets.values() {
+            specs.push(market.read().await.spec.clone());
+        }
+        specs.sort_by(|a, b| a.id.cmp(&b.id));
+        config::save_json(
+            &self.settings.data_dir.join("markets.json"),
+            &PersistedMarkets {
+                active: self.active.clone(),
+                markets: specs,
+            },
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub async fn summaries(&self) -> serde_json::Value {
+        let mut ids: Vec<_> = self.markets.keys().cloned().collect();
+        ids.sort();
+        let mut markets = Vec::new();
+        for id in ids {
+            if let Some(market) = self.markets.get(&id) {
+                markets.push(market.read().await.summary(id == self.active));
+            }
+        }
+        serde_json::json!({
+            "ok": true,
+            "active": self.active,
+            "max_markets": 12,
+            "markets": markets,
+        })
+    }
+
+    pub async fn add_markets(&mut self, source: &str, symbols: Vec<String>, interval: &str) -> Result<usize, String> {
+        if !config::valid_source(source) || !config::valid_interval(interval) {
+            return Err("不支持的数据源或周期".into());
+        }
+        if self.markets.len() >= 12 {
+            return Err("最多同时监控 12 个后台市场".into());
+        }
+        let mut added = 0;
+        for raw in symbols {
+            let Some(symbol) = config::normalize_symbol(source, &raw) else {
+                return Err(format!("无效品种代码：{raw}"));
+            };
+            let mut duplicate = false;
+            for market in self.markets.values() {
+                let current = market.read().await;
+                if current.spec.source == source && current.spec.symbol == symbol && current.spec.interval == interval {
+                    self.active = current.spec.id.clone();
+                    duplicate = true;
+                    break;
+                }
+            }
+            if duplicate {
+                continue;
+            }
+            let id = next_id(&self.markets);
+            self.spawn_market(MarketSpec {
+                id: id.clone(),
+                source: source.into(),
+                symbol,
+                interval: interval.into(),
+                active: true,
+            })
+            .await;
+            self.active = id;
+            added += 1;
+            if self.markets.len() >= 12 {
+                break;
+            }
+        }
+        self.save_markets().await?;
+        Ok(added)
+    }
+
+    pub async fn select(&mut self, id: &str) -> Result<(), String> {
+        if self.markets.contains_key(id) {
+            self.active = id.into();
+            self.save_markets().await
+        } else {
+            Err("未找到对应市场".into())
+        }
+    }
+
+    pub async fn remove(&mut self, id: &str) -> Result<(), String> {
+        if self.markets.len() <= 1 {
+            return Err("至少保留一个后台市场".into());
+        }
+        if let Some(task) = self.tasks.remove(id) {
+            task.abort();
+        }
+        if self.markets.remove(id).is_none() {
+            return Err("未找到对应市场".into());
+        }
+        if self.active == id {
+            let mut ids: Vec<_> = self.markets.keys().cloned().collect();
+            ids.sort();
+            self.active = ids.into_iter().next().unwrap_or_default();
+        }
+        self.save_markets().await
+    }
+
+    pub async fn toggle(&self, id: &str) -> Result<bool, String> {
+        let market = self.markets.get(id).ok_or_else(|| "未找到对应市场".to_string())?;
+        let mut current = market.write().await;
+        current.paused = !current.paused;
+        Ok(current.paused)
+    }
+
+    pub async fn analyze(&self, id: &str) -> Result<(), String> {
+        let market = self.markets.get(id).ok_or_else(|| "未找到对应市场".to_string())?.clone();
+        let (cycle, symbol, interval, bars, atr, price, atr_mult) = {
+            let mut cur = market.write().await;
+            cur.busy = true;
+            cur.task = "AI 实时分析".into();
+            (
+                cur.episode.cycle.clone(),
+                cur.spec.symbol.clone(),
+                cur.spec.interval.clone(),
+                cur.bars.clone(),
+                cur.atr,
+                cur.price,
+                self.settings.rules.atr_mult,
+            )
+        };
+        let cards_text = cards::prompt_examples(&self.cards, &cycle, self.settings.rules.cards_per_side.min(6));
+        let prompt = crate::llm::build_prompt(&cycle, &symbol, &interval, &bars, atr, &cards_text);
+        let client = self.client.clone();
+        let model = self.settings.model.clone();
+        let seed = self.seed.clone();
+
+        tokio::spawn(async move {
+            let res = crate::llm::decide(&client, &model, &seed, &prompt).await;
+            let mut cur = market.write().await;
+            cur.busy = false;
+            cur.task.clear();
+            match res {
+                Ok((reasoning, content)) => {
+                    if let Some(parsed) = crate::llm::extract_json(&content) {
+                        let new_cycle = parsed.get("cycle").and_then(|v| v.as_str()).unwrap_or(&cycle).to_string();
+                        let upper = parsed.get("upper").and_then(|v| v.as_f64()).unwrap_or(price + atr.max(price * 0.005));
+                        let lower = parsed.get("lower").and_then(|v| v.as_f64()).unwrap_or(price - atr.max(price * 0.005));
+                        let reason = parsed.get("reason").and_then(|v| v.as_str()).unwrap_or(&content).to_string();
+                        if upper > lower && lower > 0.0 {
+                            cur.apply_plan(new_cycle, upper, lower, reason, atr_mult);
+                        }
+                    }
+                    let event = engine::StreamEvent {
+                        id: cur.stream_log.len() as u64 + 1,
+                        t: chrono::Utc::now().timestamp(),
+                        phase: "decide".into(),
+                        reasoning,
+                        content,
+                        done: true,
+                    };
+                    cur.stream_cur = Some(event.clone());
+                    cur.stream_log.push(event.clone());
+                    if cur.stream_log.len() > 12 {
+                        cur.stream_log.remove(0);
+                    }
+                    let _ = cur.stream_tx.send(event);
+                }
+                Err(err) => {
+                    let event = engine::StreamEvent {
+                        id: cur.stream_log.len() as u64 + 1,
+                        t: chrono::Utc::now().timestamp(),
+                        phase: "decide".into(),
+                        reasoning: String::new(),
+                        content: format!("模型调用失败：{err}"),
+                        done: true,
+                    };
+                    cur.stream_cur = Some(event.clone());
+                    cur.stream_log.push(event.clone());
+                    let _ = cur.stream_tx.send(event);
+                }
+            }
+        });
+        Ok(())
+    }
+
+    pub async fn detail(&self, id: &str) -> Result<serde_json::Value, String> {
+        Ok(self.markets.get(id).ok_or_else(|| "未找到对应市场".to_string())?.read().await.detail())
+    }
+
+    pub async fn bars(&self, id: &str) -> Result<serde_json::Value, String> {
+        Ok(self.markets.get(id).ok_or_else(|| "未找到对应市场".to_string())?.read().await.bars_json())
+    }
+
+    pub async fn order(&self, id: &str, request: OrderRequest) -> Result<OrderEval, (String, Option<OrderEval>)> {
+        if let Err(msg) = risk::validate_order(&request) {
+            return Err((msg, None));
+        }
+        let market = self.markets.get(id).ok_or_else(|| ("未找到对应市场".to_string(), None))?;
+        let (source, reverse) = {
+            let current = market.read().await;
+            let rev = current.position.as_ref().is_some_and(|p| p.side != request.side);
+            (current.spec.source.clone(), rev)
+        };
+        let positions = self.positions_excluding_pending(id).await;
+        match risk::evaluate_order(&self.risk, &positions, &source, request.entry, request.sl, reverse) {
+            Ok(mut eval) => {
+                // 若开启了币安合约自动同步且为加密市场，尝试同步模拟盘委托（失败时记入风控备注，不阻塞本地模拟）。
+                if self.settings.binance.enabled && source != "us_stocks" {
+                    let sym = market.read().await.spec.symbol.clone();
+                    match broker::submit_binance_order(
+                        &self.client,
+                        &self.settings.binance,
+                        &sym,
+                        &request.side,
+                        eval.sized_notional_usd,
+                        request.entry,
+                    )
+                    .await
+                    {
+                        Ok(res) => {
+                            let oid = res.get("orderId").and_then(|v| v.as_i64()).unwrap_or(0);
+                            eval.reason.push_str(&format!(" · 已同步币安模拟盘(orderId={oid})"));
+                        }
+                        Err(err) => {
+                            eval.reason.push_str(&format!(" · 币安模拟盘同步提示：{err}"));
+                        }
+                    }
+                }
+                market.write().await.open_pending(&request, &eval);
+                Ok(eval)
+            }
+            Err(eval) => {
+                let reason = eval.reason.clone();
+                market.write().await.record_blocked_order(&request, &reason);
+                Err((reason, Some(eval)))
+            }
+        }
+    }
+
+    async fn positions(&self) -> Vec<risk::RiskPosition> {
+        let mut result = Vec::new();
+        for market in self.markets.values() {
+            result.extend(market.read().await.risk_positions());
+        }
+        result
+    }
+
+    async fn positions_excluding_pending(&self, market_id: &str) -> Vec<risk::RiskPosition> {
+        let mut result = Vec::new();
+        for (id, market) in &self.markets {
+            for pos in market.read().await.risk_positions() {
+                if id == market_id && pos.status.contains("挂单") {
+                    continue;
+                }
+                result.push(pos);
+            }
+        }
+        result
+    }
+
+    pub async fn cancel(&self, id: &str) -> Result<(), String> {
+        let market = self.markets.get(id).ok_or_else(|| "未找到对应市场".to_string())?;
+        let mut cur = market.write().await;
+        cur.pending = None;
+        cur.last_action = "cancel".into();
+        Ok(())
+    }
+
+    pub async fn close(&self, id: &str) -> Result<(), String> {
+        let market = self.markets.get(id).ok_or_else(|| "未找到对应市场".to_string())?;
+        let closed_record = {
+            let mut cur = market.write().await;
+            let Some(pos) = cur.position.take() else {
+                return Err("当前市场无持仓".into());
+            };
+            let px = if cur.price > 0.0 { cur.price } else { pos.entry };
+            let risk = (pos.entry - pos.sl).abs().max(f64::EPSILON);
+            let long = pos.side == "buy";
+            let leg_r = if long { (px - pos.entry) / risk } else { (pos.entry - px) / risk };
+            let final_r = if pos.half_closed { pos.locked_r.unwrap_or(0.0) + 0.5 * leg_r } else { leg_r };
+            let notional = pos.notional_usd.unwrap_or(pos.entry * pos.units);
+            let pnl = (final_r * notional * (risk / pos.entry.max(f64::EPSILON)) * 100.0).round() / 100.0;
+            cur.last_action = "close".into();
+            cur.steps.push(engine::Step {
+                time: chrono::Utc::now().timestamp(),
+                kind: "decision".into(),
+                action: "close".into(),
+                side: pos.side,
+                entry: pos.entry,
+                sl: pos.sl,
+                tp1: pos.tp1,
+                tp2: pos.tp2,
+                reason: format!("手动平仓 @ {:.2} ({:+.2}R / ${:+.2})", px, final_r, pnl),
+                applied: true,
+                risk_note: String::new(),
+            });
+            if cur.spec.source == "us_stocks" {
+                Some(Trade {
+                    time: chrono::Utc::now().timestamp_millis(),
+                    symbol: cur.spec.symbol.clone(),
+                    interval: cur.spec.interval.clone(),
+                    label: "手动平仓".into(),
+                    result_r: Some((final_r * 1000.0).round() / 1000.0),
+                    pnl,
+                })
+            } else {
+                None
+            }
+        };
+        if let Some(trade) = closed_record {
+            let path = self.settings.data_dir.join("us_paper_account.json");
+            let mut acct = broker::load_paper(&path);
+            acct.realized_pnl = ((acct.realized_pnl + trade.pnl) * 100.0).round() / 100.0;
+            acct.trades.push(trade);
+            let _ = broker::save_paper(&path, &acct);
+        }
+        Ok(())
+    }
+
+    pub async fn risk_snapshot(&self) -> risk::RiskSnapshot {
+        risk::snapshot(&self.risk, &self.positions().await)
+    }
+
+    pub async fn save_risk(&mut self, value: serde_json::Value) -> Result<(), String> {
+        let mut next = self.risk.clone();
+        if let Some(v) = value.get("total_capital_usd").and_then(|v| v.as_f64()) {
+            next.total_capital_usd = v.clamp(100.0, 1e9);
+        }
+        if let Some(v) = value.get("us_stock_ratio").and_then(|v| v.as_f64()) {
+            next.us_stock_ratio = v.clamp(0.0, 1.0);
+            if value.get("crypto_ratio").is_none() {
+                next.crypto_ratio = ((1.0 - next.us_stock_ratio) * 10000.0).round() / 10000.0;
+            }
+        }
+        if let Some(v) = value.get("crypto_ratio").and_then(|v| v.as_f64()) {
+            next.crypto_ratio = v.clamp(0.0, 1.0);
+            if value.get("us_stock_ratio").is_none() {
+                next.us_stock_ratio = ((1.0 - next.crypto_ratio) * 10000.0).round() / 10000.0;
+            }
+        }
+        if next.us_stock_ratio + next.crypto_ratio > 1.0001 {
+            return Err("美股与加密配比之和不能超过 100%".into());
+        }
+        for (key, target) in [
+            ("max_total_leverage", &mut next.max_total_leverage),
+            ("max_crypto_leverage", &mut next.max_crypto_leverage),
+            ("max_single_risk_pct", &mut next.max_single_risk_pct),
+            ("max_total_risk_pct", &mut next.max_total_risk_pct),
+            ("min_order_notional_usd", &mut next.min_order_notional_usd),
+        ] {
+            if let Some(v) = value.get(key).and_then(|v| v.as_f64()) {
+                *target = v.max(0.01);
+            }
+        }
+        if let Some(v) = value.get("enabled").and_then(|v| v.as_bool()) {
+            next.enabled = v;
+        }
+        self.risk = next;
+        config::save_json(&self.settings.data_dir.join("portfolio_risk.json"), &self.risk)
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn pnl(&self, account: &str) -> serde_json::Value {
+        if account == "binance" {
+            match broker::binance_pnl(&self.client, &self.settings.binance).await {
+                Ok(value) => return value,
+                Err(error) => {
+                    return serde_json::json!({
+                        "ok": false,
+                        "account": "binance",
+                        "title": "BINANCE TESTNET · 模拟盘累计收益",
+                        "mode": if self.settings.binance.mode.is_empty() { "testnet" } else { &self.settings.binance.mode },
+                        "currency": "USDT",
+                        "currency_symbol": "USDT",
+                        "equity": 0.0, "initial_capital": 0.0, "available": 0.0,
+                        "realized_pnl": 0.0, "unrealized_pnl": 0.0, "total_pnl": 0.0, "return_pct": 0.0,
+                        "trade_count": 0, "wins": 0, "losses": 0, "flats": 0,
+                        "position": serde_json::Value::Null,
+                        "recent_trades": [],
+                        "updated_at": chrono::Utc::now().timestamp_millis(),
+                        "note": "读取币安合约账户失败，请检查 ~/.config/self-evolving-trader/binance.json 与网络代理。",
+                        "error": error,
+                    });
+                }
+            }
+        }
+        self.paper_pnl().await
+    }
+
+    async fn paper_pnl(&self) -> serde_json::Value {
+        let paper = broker::load_paper(&self.settings.data_dir.join("us_paper_account.json"));
+        let initial = if paper.initial_capital > 0.0 {
+            paper.initial_capital
+        } else {
+            self.risk.total_capital_usd * self.risk.us_stock_ratio
+        };
+        let mut unrealized = 0.0f64;
+        let mut active_pos = serde_json::Value::Null;
+        for market in self.markets.values() {
+            let cur = market.read().await;
+            if cur.spec.source != "us_stocks" {
+                continue;
+            }
+            if let Some(pos) = &cur.position {
+                let px = if cur.price > 0.0 { cur.price } else { pos.entry };
+                let risk = (pos.entry - pos.sl).abs().max(f64::EPSILON);
+                let notional = pos.notional_usd.unwrap_or(pos.entry * pos.units);
+                let upl = pos.unrealized_r * notional * (risk / pos.entry.max(f64::EPSILON));
+                unrealized += upl;
+                if active_pos.is_null() {
+                    active_pos = serde_json::json!({
+                        "symbol": cur.spec.symbol,
+                        "interval": cur.spec.interval,
+                        "side": pos.side,
+                        "units": pos.units,
+                        "entry": pos.entry,
+                        "price": px,
+                        "unrealized_pnl": (upl * 100.0).round() / 100.0,
+                        "locked_pnl": (pos.locked_r.unwrap_or(0.0) * notional * (risk / pos.entry.max(f64::EPSILON)) * 100.0).round() / 100.0,
+                    });
+                }
+            }
+        }
+        let total_pnl = paper.realized_pnl + unrealized;
+        let equity = initial + total_pnl;
+        let wins = paper.trades.iter().filter(|t| t.pnl > 0.0).count();
+        let losses = paper.trades.iter().filter(|t| t.pnl < 0.0).count();
+        let flats = paper.trades.len().saturating_sub(wins + losses);
+        serde_json::json!({
+            "ok": true,
+            "account": "us_stocks",
+            "title": "US STOCKS · 模拟盘累计收益",
+            "mode": "paper",
+            "currency": "USD",
+            "currency_symbol": "$",
+            "equity": (equity * 100.0).round() / 100.0,
+            "initial_capital": (initial * 100.0).round() / 100.0,
+            "available": (equity * 100.0).round() / 100.0,
+            "realized_pnl": (paper.realized_pnl * 100.0).round() / 100.0,
+            "unrealized_pnl": (unrealized * 100.0).round() / 100.0,
+            "total_pnl": (total_pnl * 100.0).round() / 100.0,
+            "return_pct": if initial > 0.0 { (total_pnl / initial * 100.0 * 10000.0).round() / 10000.0 } else { 0.0 },
+            "trade_count": paper.trades.len(),
+            "wins": wins,
+            "losses": losses,
+            "flats": flats,
+            "position": active_pos,
+            "recent_trades": paper.trades.iter().rev().take(30).collect::<Vec<_>>(),
+            "updated_at": chrono::Utc::now().timestamp_millis(),
+            "note": "美股本地 USD 模拟盘，受 80/20 组合风控定仓约束，不向真实券商下单。",
+            "error": "",
+        })
+    }
+}
+
+fn next_id(markets: &HashMap<String, Arc<RwLock<MarketState>>>) -> String {
+    for number in 1..1000 {
+        let id = format!("m{number}");
+        if !markets.contains_key(&id) {
+            return id;
+        }
+    }
+    "m_new".into()
+}

@@ -1,0 +1,21 @@
+# Graphify output
+graphify-out/
+
+# Vendored / minified third-party assets
+web/static/vendor/
+
+# Chat screenshots and static guide images
+qunyou/
+web/static/binance-guide/
+web/static/cloud-guide/
+
+# Local caches, test temp data and runtime output
+.pytest_cache/
+.pytest_tmp/
+.uv-cache/
+__pycache__/
+episodes/
+episodes_live/
+data/perp_backtest/
+data/portfolio_backtest/
+knowledge/cards_live/

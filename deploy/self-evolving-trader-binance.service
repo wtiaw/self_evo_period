@@ -8,12 +8,13 @@ Type=simple
 User=ubuntu
 Group=ubuntu
 WorkingDirectory=/home/ubuntu/self-evolving-trader-binance
-Environment=PYTHONUNBUFFERED=1
-Environment=MALLOC_ARENA_MAX=2
-Environment=TRADER_AI_SUBPROCESS=1
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE
-ExecStart=/home/ubuntu/self-evolving-trader-binance/.venv/bin/python -m web.run
+Environment=TRADER_HOST=127.0.0.1
+Environment=TRADER_PORT=8777
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ExecStart=/home/ubuntu/self-evolving-trader-binance/target/release/self_evo_period
 Restart=always
 RestartSec=5
 TimeoutStopSec=20
