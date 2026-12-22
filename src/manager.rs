@@ -1,12 +1,15 @@
 use std::{collections::HashMap, sync::Arc};
 
-use tokio::{sync::RwLock, task::JoinHandle};
+use tokio::{
+    sync::{mpsc, RwLock, Semaphore},
+    task::JoinHandle,
+};
 
 use crate::{
     broker::{self, Trade},
     cards,
     config::{self, MarketSpec, PersistedMarkets, Settings},
-    engine::{self, MarketState},
+    engine::{self, MarketSignal, MarketState, TickEvent},
     net,
     risk::{self, OrderEval, OrderRequest, PortfolioConfig},
 };
@@ -25,6 +28,8 @@ pub struct Manager {
     pub cards: Vec<cards::Card>,
     pub seed: String,
     pub client: reqwest::Client,
+    pub signal_tx: mpsc::UnboundedSender<MarketSignal>,
+    pub ai_sem: Arc<Semaphore>,
 }
 
 impl AppState {
@@ -36,6 +41,7 @@ impl AppState {
         let risk = config::load_json(&settings.data_dir.join("portfolio_risk.json")).unwrap_or_default();
         let cards = cards::load_cards(&settings.root, None).unwrap_or_default();
         let seed = cards::load_seed_prompt(&settings.root).unwrap_or_default();
+        let (signal_tx, signal_rx) = mpsc::unbounded_channel();
         let mut manager = Manager {
             settings,
             markets: HashMap::new(),
@@ -45,6 +51,8 @@ impl AppState {
             cards,
             seed,
             client,
+            signal_tx,
+            ai_sem: Arc::new(Semaphore::new(1)),
         };
         for spec in persisted.markets {
             manager.spawn_market(spec).await;
@@ -52,9 +60,9 @@ impl AppState {
         if !manager.markets.contains_key(&manager.active) {
             manager.active = manager.markets.keys().next().cloned().unwrap_or_default();
         }
-        Ok(Self {
-            manager: Arc::new(RwLock::new(manager)),
-        })
+        let shared = Arc::new(RwLock::new(manager));
+        spawn_signal_coordinator(shared.clone(), signal_rx);
+        Ok(Self { manager: shared })
     }
 
     pub async fn settings(&self) -> Settings {
@@ -62,14 +70,48 @@ impl AppState {
     }
 }
 
+fn spawn_signal_coordinator(
+    manager: Arc<RwLock<Manager>>,
+    mut rx: mpsc::UnboundedReceiver<MarketSignal>,
+) {
+    tokio::spawn(async move {
+        while let Some(signal) = rx.recv().await {
+            match signal {
+                MarketSignal::BarClosed(id, _bar_time) => {
+                    let mgr = manager.read().await;
+                    let _ = mgr.analyze(&id).await;
+                }
+                MarketSignal::AutoOrder(id, req) => {
+                    let mgr = manager.read().await;
+                    let _ = mgr.order(&id, req).await;
+                }
+                MarketSignal::AutoCancel(id) => {
+                    let mgr = manager.read().await;
+                    let _ = mgr.cancel(&id).await;
+                }
+                MarketSignal::AutoClose(id) => {
+                    let mgr = manager.read().await;
+                    let _ = mgr.close(&id).await;
+                }
+                MarketSignal::Tick(id, event) => {
+                    let mgr = manager.read().await;
+                    mgr.handle_tick_event(&id, event).await;
+                }
+            }
+        }
+    });
+}
+
 impl Manager {
     async fn spawn_market(&mut self, spec: MarketSpec) {
         let id = spec.id.clone();
-        let market = Arc::new(RwLock::new(MarketState::new(spec)));
+        let cp_path = self.settings.data_dir.join("checkpoints").join(format!("{id}.json"));
+        let market = Arc::new(RwLock::new(MarketState::with_checkpoint(spec, cp_path)));
         let task_market = market.clone();
         let client = self.client.clone();
+        let signal_tx = self.signal_tx.clone();
         let task = tokio::spawn(async move {
-            engine::run_market(task_market, client).await;
+            engine::run_market(task_market, client, signal_tx).await;
         });
         self.markets.insert(id.clone(), market);
         self.tasks.insert(id, task);
@@ -170,6 +212,7 @@ impl Manager {
         if self.markets.remove(id).is_none() {
             return Err("未找到对应市场".into());
         }
+        let _ = std::fs::remove_file(self.settings.data_dir.join("checkpoints").join(format!("{id}.json")));
         if self.active == id {
             let mut ids: Vec<_> = self.markets.keys().cloned().collect();
             ids.sort();
@@ -182,6 +225,7 @@ impl Manager {
         let market = self.markets.get(id).ok_or_else(|| "未找到对应市场".to_string())?;
         let mut current = market.write().await;
         current.paused = !current.paused;
+        current.save_checkpoint();
         Ok(current.paused)
     }
 
@@ -189,6 +233,9 @@ impl Manager {
         let market = self.markets.get(id).ok_or_else(|| "未找到对应市场".to_string())?.clone();
         let (cycle, symbol, interval, bars, atr, price, atr_mult) = {
             let mut cur = market.write().await;
+            if cur.busy {
+                return Ok(());
+            }
             cur.busy = true;
             cur.task = "AI 实时分析".into();
             (
@@ -201,56 +248,95 @@ impl Manager {
                 self.settings.rules.atr_mult,
             )
         };
-        let cards_text = cards::prompt_examples(&self.cards, &cycle, self.settings.rules.cards_per_side.min(6));
+        let latest_cards = cards::load_cards(&self.settings.root, None).unwrap_or_else(|_| self.cards.clone());
+        let cards_text = cards::prompt_examples(&latest_cards, &cycle, self.settings.rules.cards_per_side.min(6));
         let prompt = crate::llm::build_prompt(&cycle, &symbol, &interval, &bars, atr, &cards_text);
         let client = self.client.clone();
         let model = self.settings.model.clone();
         let seed = self.seed.clone();
+        let ai_sem = self.ai_sem.clone();
+        let signal_tx = self.signal_tx.clone();
+        let market_id = id.to_string();
 
         tokio::spawn(async move {
+            let _permit = ai_sem.acquire_owned().await;
             let res = crate::llm::decide(&client, &model, &seed, &prompt).await;
-            let mut cur = market.write().await;
-            cur.busy = false;
-            cur.task.clear();
-            match res {
-                Ok((reasoning, content)) => {
-                    if let Some(parsed) = crate::llm::extract_json(&content) {
-                        let new_cycle = parsed.get("cycle").and_then(|v| v.as_str()).unwrap_or(&cycle).to_string();
-                        let upper = parsed.get("upper").and_then(|v| v.as_f64()).unwrap_or(price + atr.max(price * 0.005));
-                        let lower = parsed.get("lower").and_then(|v| v.as_f64()).unwrap_or(price - atr.max(price * 0.005));
-                        let reason = parsed.get("reason").and_then(|v| v.as_str()).unwrap_or(&content).to_string();
-                        if upper > lower && lower > 0.0 {
-                            cur.apply_plan(new_cycle, upper, lower, reason, atr_mult);
+            let mut auto_signal: Option<MarketSignal> = None;
+            {
+                let mut cur = market.write().await;
+                cur.busy = false;
+                cur.task.clear();
+                match res {
+                    Ok((reasoning, content)) => {
+                        if let Some(parsed) = crate::llm::extract_json(&content) {
+                            let new_cycle = parsed.get("cycle").and_then(|v| v.as_str()).unwrap_or(&cycle).to_string();
+                            let upper = parsed.get("upper").and_then(|v| v.as_f64()).unwrap_or(price + atr.max(price * 0.005));
+                            let lower = parsed.get("lower").and_then(|v| v.as_f64()).unwrap_or(price - atr.max(price * 0.005));
+                            let reason = parsed.get("reason").and_then(|v| v.as_str()).unwrap_or(&content).to_string();
+                            if upper > lower && lower > 0.0 {
+                                cur.apply_plan(new_cycle, upper, lower, reason, atr_mult);
+                            }
+                            let action = parsed.get("action").and_then(|v| v.as_str()).unwrap_or("hold");
+                            if matches!(action, "place_stop" | "place_limit") && cur.position.is_none() && cur.pending.is_none() {
+                                let side = parsed.get("side").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+                                let entry = parsed.get("entry").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                                let sl = parsed.get("sl").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                                let tp1 = parsed.get("tp1").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                                let tp2 = parsed.get("tp2").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                                let req = OrderRequest {
+                                    kind: if action == "place_stop" { "stop".into() } else { "limit".into() },
+                                    side,
+                                    entry,
+                                    sl,
+                                    tp1,
+                                    tp2,
+                                };
+                                if risk::validate_order(&req).is_ok() {
+                                    auto_signal = Some(MarketSignal::AutoOrder(market_id.clone(), req));
+                                }
+                            } else if action == "cancel" && cur.pending.is_some() {
+                                auto_signal = Some(MarketSignal::AutoCancel(market_id.clone()));
+                            } else if action == "close" && cur.position.is_some() {
+                                auto_signal = Some(MarketSignal::AutoClose(market_id.clone()));
+                            }
                         }
+                        let event = engine::StreamEvent {
+                            id: cur.stream_log.len() as u64 + 1,
+                            t: chrono::Utc::now().timestamp(),
+                            phase: "decide".into(),
+                            reasoning,
+                            content,
+                            done: true,
+                        };
+                        cur.stream_cur = Some(event.clone());
+                        cur.stream_log.push(event.clone());
+                        if cur.stream_log.len() > 20 {
+                            cur.stream_log.remove(0);
+                        }
+                        cur.save_checkpoint();
+                        let _ = cur.stream_tx.send(event);
                     }
-                    let event = engine::StreamEvent {
-                        id: cur.stream_log.len() as u64 + 1,
-                        t: chrono::Utc::now().timestamp(),
-                        phase: "decide".into(),
-                        reasoning,
-                        content,
-                        done: true,
-                    };
-                    cur.stream_cur = Some(event.clone());
-                    cur.stream_log.push(event.clone());
-                    if cur.stream_log.len() > 12 {
-                        cur.stream_log.remove(0);
+                    Err(err) => {
+                        let event = engine::StreamEvent {
+                            id: cur.stream_log.len() as u64 + 1,
+                            t: chrono::Utc::now().timestamp(),
+                            phase: "decide".into(),
+                            reasoning: String::new(),
+                            content: format!("模型调用失败：{err}"),
+                            done: true,
+                        };
+                        cur.stream_cur = Some(event.clone());
+                        cur.stream_log.push(event.clone());
+                        if cur.stream_log.len() > 20 {
+                            cur.stream_log.remove(0);
+                        }
+                        cur.save_checkpoint();
+                        let _ = cur.stream_tx.send(event);
                     }
-                    let _ = cur.stream_tx.send(event);
                 }
-                Err(err) => {
-                    let event = engine::StreamEvent {
-                        id: cur.stream_log.len() as u64 + 1,
-                        t: chrono::Utc::now().timestamp(),
-                        phase: "decide".into(),
-                        reasoning: String::new(),
-                        content: format!("模型调用失败：{err}"),
-                        done: true,
-                    };
-                    cur.stream_cur = Some(event.clone());
-                    cur.stream_log.push(event.clone());
-                    let _ = cur.stream_tx.send(event);
-                }
+            }
+            if let Some(sig) = auto_signal {
+                let _ = signal_tx.send(sig);
             }
         });
         Ok(())
@@ -277,29 +363,19 @@ impl Manager {
         let positions = self.positions_excluding_pending(id).await;
         match risk::evaluate_order(&self.risk, &positions, &source, request.entry, request.sl, reverse) {
             Ok(mut eval) => {
-                // 若开启了币安合约自动同步且为加密市场，尝试同步模拟盘委托（失败时记入风控备注，不阻塞本地模拟）。
-                if self.settings.binance.enabled && source != "us_stocks" {
-                    let sym = market.read().await.spec.symbol.clone();
-                    match broker::submit_binance_order(
-                        &self.client,
-                        &self.settings.binance,
-                        &sym,
-                        &request.side,
-                        eval.sized_notional_usd,
-                        request.entry,
-                    )
-                    .await
-                    {
-                        Ok(res) => {
-                            let oid = res.get("orderId").and_then(|v| v.as_i64()).unwrap_or(0);
-                            eval.reason.push_str(&format!(" · 已同步币安模拟盘(orderId={oid})"));
-                        }
-                        Err(err) => {
-                            eval.reason.push_str(&format!(" · 币安模拟盘同步提示：{err}"));
-                        }
+                let immediate_ev = {
+                    let mut cur = market.write().await;
+                    cur.open_pending(&request, &eval);
+                    cur.try_fill_pending()
+                };
+                if let Some(ev) = immediate_ev {
+                    self.handle_tick_event(id, ev).await;
+                    if self.settings.binance.enabled && source != "us_stocks" {
+                        eval.reason.push_str(" · 已触价并同步币安模拟盘");
                     }
+                } else if self.settings.binance.enabled && source != "us_stocks" {
+                    eval.reason.push_str(" · 已挂单等待触价（触价后自动同步币安模拟盘）");
                 }
-                market.write().await.open_pending(&request, &eval);
                 Ok(eval)
             }
             Err(eval) => {
@@ -336,12 +412,114 @@ impl Manager {
         let mut cur = market.write().await;
         cur.pending = None;
         cur.last_action = "cancel".into();
+        cur.save_checkpoint();
         Ok(())
+    }
+
+    pub async fn handle_tick_event(&self, id: &str, event: TickEvent) {
+        match event {
+            TickEvent::Filled { source, symbol, side, notional_usd, price, reduce_only } => {
+                if self.settings.binance.enabled && source != "us_stocks" {
+                    let note = match broker::submit_binance_order(
+                        &self.client,
+                        &self.settings.binance,
+                        &symbol,
+                        &side,
+                        notional_usd,
+                        price,
+                        reduce_only,
+                    )
+                    .await
+                    {
+                        Ok(res) => format!("已同步币安模拟盘开仓(orderId={})", res.get("orderId").and_then(|v| v.as_i64()).unwrap_or(0)),
+                        Err(err) => format!("币安模拟盘开仓同步提示：{err}"),
+                    };
+                    self.append_step_note(id, &note).await;
+                }
+            }
+            TickEvent::Tp1Partial { source, symbol, close_side, half_notional_usd, price } => {
+                if self.settings.binance.enabled && source != "us_stocks" {
+                    let note = match broker::submit_binance_order(
+                        &self.client,
+                        &self.settings.binance,
+                        &symbol,
+                        &close_side,
+                        half_notional_usd,
+                        price,
+                        true,
+                    )
+                    .await
+                    {
+                        Ok(res) => format!("币安模拟盘 TP1 半仓平仓成功(orderId={})", res.get("orderId").and_then(|v| v.as_i64()).unwrap_or(0)),
+                        Err(err) => format!("币安模拟盘半仓同步提示：{err}"),
+                    };
+                    self.append_step_note(id, &note).await;
+                }
+            }
+            TickEvent::Closed {
+                source,
+                symbol,
+                interval,
+                close_side,
+                remaining_notional_usd,
+                price,
+                outcome,
+                final_r,
+                pnl,
+            } => {
+                if source == "us_stocks" {
+                    let path = self.settings.data_dir.join("us_paper_account.json");
+                    let mut acct = broker::load_paper(&path);
+                    let rounded_pnl = (pnl * 100.0).round() / 100.0;
+                    acct.realized_pnl = ((acct.realized_pnl + rounded_pnl) * 100.0).round() / 100.0;
+                    acct.trades.push(Trade {
+                        time: chrono::Utc::now().timestamp_millis(),
+                        symbol,
+                        interval,
+                        label: outcome,
+                        result_r: Some((final_r * 1000.0).round() / 1000.0),
+                        pnl: rounded_pnl,
+                    });
+                    let _ = broker::save_paper(&path, &acct);
+                } else if self.settings.binance.enabled {
+                    let note = match broker::submit_binance_order(
+                        &self.client,
+                        &self.settings.binance,
+                        &symbol,
+                        &close_side,
+                        remaining_notional_usd,
+                        price,
+                        true,
+                    )
+                    .await
+                    {
+                        Ok(res) => format!("币安模拟盘自动平仓成功(orderId={})", res.get("orderId").and_then(|v| v.as_i64()).unwrap_or(0)),
+                        Err(err) => format!("币安模拟盘平仓同步提示：{err}"),
+                    };
+                    self.append_step_note(id, &note).await;
+                }
+            }
+        }
+    }
+
+    async fn append_step_note(&self, id: &str, note: &str) {
+        if let Some(market) = self.markets.get(id) {
+            let mut cur = market.write().await;
+            if let Some(last) = cur.steps.last_mut() {
+                if last.risk_note.is_empty() {
+                    last.risk_note = note.to_string();
+                } else {
+                    last.risk_note.push_str(" · ");
+                    last.risk_note.push_str(note);
+                }
+                cur.save_checkpoint();
+            }
+        }
     }
 
     pub async fn close(&self, id: &str) -> Result<(), String> {
         let market = self.markets.get(id).ok_or_else(|| "未找到对应市场".to_string())?;
-        let closed_record = {
+        let (closed_record, binance_close) = {
             let mut cur = market.write().await;
             let Some(pos) = cur.position.take() else {
                 return Err("当前市场无持仓".into());
@@ -351,8 +529,10 @@ impl Manager {
             let long = pos.side == "buy";
             let leg_r = if long { (px - pos.entry) / risk } else { (pos.entry - px) / risk };
             let final_r = if pos.half_closed { pos.locked_r.unwrap_or(0.0) + 0.5 * leg_r } else { leg_r };
-            let notional = pos.notional_usd.unwrap_or(pos.entry * pos.units);
-            let pnl = (final_r * notional * (risk / pos.entry.max(f64::EPSILON)) * 100.0).round() / 100.0;
+            let full_notional = pos.notional_usd.unwrap_or(pos.entry * pos.units);
+            let rem_notional = if pos.half_closed { full_notional * 0.5 } else { full_notional };
+            let pnl = (final_r * full_notional * (risk / pos.entry.max(f64::EPSILON)) * 100.0).round() / 100.0;
+            let close_side = if pos.side == "buy" { "sell".to_string() } else { "buy".to_string() };
             cur.last_action = "close".into();
             cur.steps.push(engine::Step {
                 time: chrono::Utc::now().timestamp(),
@@ -367,17 +547,21 @@ impl Manager {
                 applied: true,
                 risk_note: String::new(),
             });
+            cur.save_checkpoint();
             if cur.spec.source == "us_stocks" {
-                Some(Trade {
-                    time: chrono::Utc::now().timestamp_millis(),
-                    symbol: cur.spec.symbol.clone(),
-                    interval: cur.spec.interval.clone(),
-                    label: "手动平仓".into(),
-                    result_r: Some((final_r * 1000.0).round() / 1000.0),
-                    pnl,
-                })
+                (
+                    Some(Trade {
+                        time: chrono::Utc::now().timestamp_millis(),
+                        symbol: cur.spec.symbol.clone(),
+                        interval: cur.spec.interval.clone(),
+                        label: "手动平仓".into(),
+                        result_r: Some((final_r * 1000.0).round() / 1000.0),
+                        pnl,
+                    }),
+                    None,
+                )
             } else {
-                None
+                (None, Some((cur.spec.symbol.clone(), close_side, rem_notional, px)))
             }
         };
         if let Some(trade) = closed_record {
@@ -386,6 +570,25 @@ impl Manager {
             acct.realized_pnl = ((acct.realized_pnl + trade.pnl) * 100.0).round() / 100.0;
             acct.trades.push(trade);
             let _ = broker::save_paper(&path, &acct);
+        }
+        if let Some((sym, close_side, rem_notional, px)) = binance_close {
+            if self.settings.binance.enabled {
+                let note = match broker::submit_binance_order(
+                    &self.client,
+                    &self.settings.binance,
+                    &sym,
+                    &close_side,
+                    rem_notional,
+                    px,
+                    true,
+                )
+                .await
+                {
+                    Ok(res) => format!("币安模拟盘平仓成功(orderId={})", res.get("orderId").and_then(|v| v.as_i64()).unwrap_or(0)),
+                    Err(err) => format!("币安模拟盘平仓提示：{err}"),
+                };
+                self.append_step_note(id, &note).await;
+            }
         }
         Ok(())
     }

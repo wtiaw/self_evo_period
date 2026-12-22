@@ -108,9 +108,9 @@
     "semantic_hash": ""
   },
   "frontend/src/components/ChartPanel.tsx": {
-    "mtime": 1797951873.3473816,
-    "seen": 1797952607.040294,
-    "ast_hash": "ddb2db6faf47b773966c0e7b624697e6",
+    "mtime": 1797954188.689536,
+    "seen": 1797954821.6011076,
+    "ast_hash": "d625fd5662684e9279a7a1a0aaaaacd7",
     "semantic_hash": ""
   },
   "frontend/src/components/PnlPanel.tsx": {
@@ -126,9 +126,9 @@
     "semantic_hash": ""
   },
   "frontend/src/components/SettingsPanel.tsx": {
-    "mtime": 1797951976.9334652,
-    "seen": 1797952607.040296,
-    "ast_hash": "709d63a7193547ab3ba23252c8fa4e65",
+    "mtime": 1797954447.0431206,
+    "seen": 1797954821.6011107,
+    "ast_hash": "7b0e55fc9beda346ee1fd3111db28af7",
     "semantic_hash": ""
   },
   "frontend/src/components/TopBar.tsx": {
@@ -186,21 +186,21 @@
     "semantic_hash": ""
   },
   "src/api.rs": {
-    "mtime": 1797953124.6879022,
-    "seen": 1797953218.9864302,
-    "ast_hash": "e6b89f7f546ebcb559ae8c3760f82b85",
+    "mtime": 1797954281.8979318,
+    "seen": 1797954821.6011198,
+    "ast_hash": "def8862ce171bb0308d61d88fef4ddd9",
     "semantic_hash": ""
   },
   "src/broker.rs": {
-    "mtime": 1797953663.6022985,
-    "seen": 1797953845.745983,
-    "ast_hash": "5b50ec98fc750075544f03d9568de910",
+    "mtime": 1797954597.6685483,
+    "seen": 1797954821.6011205,
+    "ast_hash": "84f8bd38b0e0a5e0a44a77d36730aba0",
     "semantic_hash": ""
   },
   "src/cards.rs": {
-    "mtime": 1797952944.4646597,
-    "seen": 1797953218.9864323,
-    "ast_hash": "eaf1886869410764e5daf1d66951ec69",
+    "mtime": 1797955345.6081991,
+    "seen": 1797955698.130037,
+    "ast_hash": "a9e11f089c437bb7ac2498ebc159e342",
     "semantic_hash": ""
   },
   "src/config.rs": {
@@ -210,9 +210,9 @@
     "semantic_hash": ""
   },
   "src/engine.rs": {
-    "mtime": 1797953090.6354396,
-    "seen": 1797953218.986434,
-    "ast_hash": "4cc19bb08bdb655ed6b7f38de7a618ff",
+    "mtime": 1797954803.3510385,
+    "seen": 1797954821.601125,
+    "ast_hash": "115b6a245a2f13d00ba4812853a28955",
     "semantic_hash": ""
   },
   "src/feeds.rs": {
@@ -228,21 +228,21 @@
     "semantic_hash": ""
   },
   "src/llm.rs": {
-    "mtime": 1797953780.072605,
-    "seen": 1797953845.7459931,
-    "ast_hash": "73f4a980165edea4a4585685a4f4b0ef",
+    "mtime": 1797954597.7384672,
+    "seen": 1797954821.6011279,
+    "ast_hash": "37eca0b9fd59f9fff2415fa5c29db44c",
     "semantic_hash": ""
   },
   "src/main.rs": {
-    "mtime": 1797951723.8929389,
-    "seen": 1797952607.0403106,
-    "ast_hash": "35e90f047e55eebcba135d44717f9a64",
+    "mtime": 1797954281.8096344,
+    "seen": 1797954821.6011288,
+    "ast_hash": "8449cb392b70e5f55ef44fad45cba14e",
     "semantic_hash": ""
   },
   "src/manager.rs": {
-    "mtime": 1797953577.4093926,
-    "seen": 1797953845.7459965,
-    "ast_hash": "3ba340e8f01938413c127466328334c4",
+    "mtime": 1797954701.0327635,
+    "seen": 1797954821.6011295,
+    "ast_hash": "5ebc1ef4cf648ef5ce32db7b1c9fb28e",
     "semantic_hash": ""
   },
   "src/net.rs": {
@@ -261,6 +261,12 @@
     "mtime": 1797951763.5915844,
     "seen": 1797952607.0403183,
     "ast_hash": "cc7f55dbc98e810f8c21eea502fa35a4",
+    "semantic_hash": ""
+  },
+  "src/card_gen.rs": {
+    "mtime": 1797955345.681278,
+    "seen": 1797955698.1300356,
+    "ast_hash": "f174e46514e5a1cb6bbfddc2c679f74c",
     "semantic_hash": ""
   },
   "frontend/package-lock.json": {

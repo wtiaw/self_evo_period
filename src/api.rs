@@ -257,9 +257,9 @@ async fn pnl(State(state): State<AppState>, Query(query): Query<PnlQuery>) -> Re
 }
 
 async fn cards_get(State(state): State<AppState>, Query(query): Query<CardsQuery>) -> Response {
-    let manager = state.manager.read().await;
-    let filtered: Vec<_> = manager
-        .cards
+    let root = state.manager.read().await.settings.root.clone();
+    let all_cards = cards::load_cards(&root, None).unwrap_or_default();
+    let filtered: Vec<_> = all_cards
         .iter()
         .filter(|card| query.cycle.as_deref().filter(|s| !s.is_empty()).is_none_or(|c| card.cycle == c))
         .cloned()
@@ -271,7 +271,7 @@ async fn cards_get(State(state): State<AppState>, Query(query): Query<CardsQuery
     let items: Vec<_> = filtered.into_iter().skip(start).take(page_size).collect();
     json(serde_json::json!({
         "ok": true,
-        "cycles": cards::summaries(&manager.cards),
+        "cycles": cards::summaries(&all_cards),
         "page": page,
         "pages": pages,
         "cards": items,

@@ -1,5 +1,6 @@
 mod api;
 mod broker;
+mod card_gen;
 mod cards;
 mod config;
 mod engine;
@@ -17,6 +18,19 @@ use manager::AppState;
 
 #[tokio::main]
 async fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--gen-cards") {
+        let count = args
+            .windows(2)
+            .find(|w| w[0] == "--count")
+            .and_then(|w| w[1].parse::<usize>().ok())
+            .unwrap_or(35);
+        if let Err(error) = card_gen::run_cli(count).await {
+            eprintln!("card generator error: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Err(error) = run().await {
         eprintln!("server error: {error}");
         std::process::exit(1);

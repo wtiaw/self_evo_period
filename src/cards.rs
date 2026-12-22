@@ -34,7 +34,11 @@ pub struct CycleSummary {
 pub fn load_cards(root: &Path, cycle: Option<&str>) -> io::Result<Vec<Card>> {
     let mut cards = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for directory in [root.join("knowledge/cards"), root.join("knowledge/cards_live")] {
+    for directory in [
+        root.join("knowledge/cards"),
+        root.join("knowledge/cards_live"),
+        root.join(".trader_data/cards"),
+    ] {
         if !directory.exists() {
             continue;
         }

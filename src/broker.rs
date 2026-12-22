@@ -221,7 +221,48 @@ pub fn compute_binance_order_qty(notional_usd: f64, margin_usdt: f64, leverage: 
     }
 }
 
-/// 当 binance.json 中 enabled=true 时，按 80/20 风控定仓向币安合约模拟盘提交限价/市价或保护单。
+/// 设置币安合约模拟盘杠杆倍数（失败不阻塞，仅返回提示）。
+pub async fn set_binance_leverage(
+    client: &Client,
+    config: &crate::config::BinanceConfig,
+    symbol: &str,
+) -> Result<(), String> {
+    if !config.enabled || config.api_key.is_empty() || config.secret_key.is_empty() {
+        return Ok(());
+    }
+    let base = if config.base.is_empty() {
+        "https://demo-fapi.binance.com"
+    } else {
+        config.base.trim_end_matches('/')
+    };
+    let lev = config.leverage.round().clamp(1.0, 20.0) as u32;
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_millis();
+    let query = format!(
+        "symbol={}&leverage={}&timestamp={}&recvWindow=5000",
+        symbol.to_ascii_uppercase(),
+        lev,
+        timestamp
+    );
+    let sig = sign_query(&config.secret_key, &query)?;
+    let url = format!("{base}/fapi/v1/leverage?{query}&signature={sig}");
+    let resp = client
+        .post(&url)
+        .header("X-MBX-APIKEY", &config.api_key)
+        .send()
+        .await
+        .map_err(|e| format!("设置杠杆网络错误：{e}"))?;
+    if !resp.status().is_success() {
+        let code = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("设置杠杆 HTTP {code}: {}", text.chars().take(120).collect::<String>()));
+    }
+    Ok(())
+}
+
+/// 当 binance.json 中 enabled=true 时，按 80/20 风控定仓向币安合约模拟盘提交市价开仓或 reduceOnly 平仓单。
 pub async fn submit_binance_order(
     client: &Client,
     config: &crate::config::BinanceConfig,
@@ -229,6 +270,7 @@ pub async fn submit_binance_order(
     side: &str,
     notional_usd: f64,
     price: f64,
+    reduce_only: bool,
 ) -> Result<serde_json::Value, String> {
     if !config.enabled || config.api_key.is_empty() || config.secret_key.is_empty() {
         return Err("币安自动下单未启用或未配置凭据".into());
@@ -241,7 +283,14 @@ pub async fn submit_binance_order(
     } else {
         config.base.trim_end_matches('/')
     };
-    let qty = compute_binance_order_qty(notional_usd, config.margin_usdt, config.leverage, price);
+    if !reduce_only {
+        let _ = set_binance_leverage(client, config, symbol).await;
+    }
+    let qty = if reduce_only {
+        compute_binance_order_qty(notional_usd, 0.0, 1.0, price)
+    } else {
+        compute_binance_order_qty(notional_usd, config.margin_usdt, config.leverage, price)
+    };
     if qty <= 0.0 {
         return Err("换算下单数量过小，低于合约最小步进".into());
     }
@@ -250,11 +299,13 @@ pub async fn submit_binance_order(
         .duration_since(UNIX_EPOCH)
         .map_err(|e| e.to_string())?
         .as_millis();
+    let reduce_flag = if reduce_only { "&reduceOnly=true" } else { "" };
     let query = format!(
-        "symbol={}&side={}&type=MARKET&quantity={}&timestamp={}&recvWindow=5000",
+        "symbol={}&side={}&type=MARKET&quantity={}{}&timestamp={}&recvWindow=5000",
         symbol.to_ascii_uppercase(),
         binance_side,
         qty,
+        reduce_flag,
         timestamp
     );
     let sig = sign_query(&config.secret_key, &query)?;

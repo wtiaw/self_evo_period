@@ -14,7 +14,7 @@ pub fn build_prompt(
     let tail: Vec<String> = bars
         .iter()
         .rev()
-        .take(25)
+        .take(40)
         .collect::<Vec<_>>()
         .into_iter()
         .rev()
@@ -39,8 +39,9 @@ pub fn build_prompt(
     out.push_str(&format!(
         "当前标的：{symbol} ({interval}) | 当前周期初判：{cycle} | ATR14={atr:.4}\n\
          最近已收盘 K 线（开,高,低,收,EMA20,量）：\n{}\n\
-         请仅基于已收盘 K 线返回结构化 JSON：\
-         {{\"cycle\":\"上涨通道|下跌通道|极速上涨|极速下跌|震荡区间\",\"upper\":阻力位,\"lower\":支撑位,\"action\":\"hold|place_stop|place_limit\",\"reason\":\"简明中文价格行为理由\"}}",
+         请仅基于已收盘 K 线返回结构化 JSON：\n\
+         - 若观望：{{\"cycle\":\"上涨通道|下跌通道|极速上涨|极速下跌|震荡区间\",\"upper\":阻力位,\"lower\":支撑位,\"action\":\"hold\",\"reason\":\"简明中文价格行为理由\"}}\n\
+         - 若具备明确价格行为优势需挂单：{{\"cycle\":\"...\",\"upper\":阻力位,\"lower\":支撑位,\"action\":\"place_stop|place_limit\",\"side\":\"buy|sell\",\"entry\":入场价,\"sl\":止损价,\"tp1\":第一止盈,\"tp2\":第二止盈,\"reason\":\"简明中文价格行为理由\"}}",
         tail.join(";")
     ));
     out
@@ -83,7 +84,7 @@ pub async fn decide(
     });
 
     // Attempt 1: shared client; Attempt 2: fresh proxied client (avoids stale proxy keep-alive);
-    // Attempt 3: fresh direct client (bypasses flaky local proxy).
+    // Attempt 3: fresh direct client (bypasses flaky local proxy). Also retries HTTP 429/5xx.
     let mut last_err = String::new();
     let mut response = None;
     for attempt in 0..3 {
@@ -100,6 +101,14 @@ pub async fn decide(
             .send()
             .await
         {
+            Ok(resp) if resp.status().as_u16() == 429 || resp.status().is_server_error() => {
+                let code = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                last_err = format!("HTTP {code}: {}", text.chars().take(180).collect::<String>());
+                if attempt < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(1200 * (attempt as u64 + 1))).await;
+                }
+            }
             Ok(resp) => {
                 response = Some(resp);
                 break;
@@ -107,12 +116,12 @@ pub async fn decide(
             Err(e) => {
                 last_err = format_reqwest_error(&e);
                 if attempt < 2 {
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
                 }
             }
         }
     }
-    let response = response.ok_or_else(|| format!("模型网络错误（已重试代理与直连）：{last_err}"))?;
+    let response = response.ok_or_else(|| format!("模型请求失败（已重试代理与直连）：{last_err}"))?;
     if !response.status().is_success() {
         let status = response.status();
         let text = response.text().await.unwrap_or_default();

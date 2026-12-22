@@ -281,7 +281,7 @@ export function SettingsPanel({ config, onSaveConfig }: SettingsPanelProps) {
         <div className="flex items-center justify-between">
           <span className="flex items-center gap-1.5 font-semibold text-[#f1f5f9]">
             <Cpu className="w-3.5 h-3.5 text-[#f59e0b]" />
-            <span>币安合约桥状态（只读）</span>
+            <span>币安合约桥状态（本地配置）</span>
           </span>
           <span
             className={`px-1.5 py-0.5 rounded text-[10px] font-mono ${
@@ -307,11 +307,11 @@ export function SettingsPanel({ config, onSaveConfig }: SettingsPanelProps) {
                 broker.enabled ? "text-[#10b981]" : "text-[#94a3b8]"
               }`}
             >
-              {broker.enabled ? "已开启自动执行" : "仅模拟 / 观察"}
+              {broker.enabled ? "已开启同步下单" : "仅观察（不发单）"}
             </div>
 
-            <div className="text-[#64748b]">默认合约</div>
-            <div className="text-right text-[#f1f5f9]">{broker.symbol || "--"}</div>
+            <div className="text-[#64748b]">下单标的</div>
+            <div className="text-right text-[#f1f5f9]">跟随当前加密市场</div>
 
             <div className="text-[#64748b]">单笔保证金 / 杠杆</div>
             <div className="text-right text-[#f1f5f9]">
